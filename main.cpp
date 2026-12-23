@@ -18,7 +18,7 @@ static const wchar_t AppTitle[] = L"Vesta UPS Monitor";
 static const UINT WM_UPS = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FIRSTRUN = WM_APP + 3;
 static UINT g_taskbarCreated, g_showMessage;
 
-enum { IdTest = 101, IdBeeper, IdTurnOff, IdSettings, IdOpen, IdClose, IdQuickTest, IdFullTest, IdStopTest };
+enum { IdTest = 101, IdBeeper, IdTurnOff, IdSettings, IdOpen, IdClose, IdQuickTest, IdMeasure, IdStopTest };
 enum { TimerSecond = 1, TimerTray, TimerForce };
 
 // ---------------------------------------------------------------------------------------------
@@ -44,6 +44,12 @@ static std::wstring Minutes(double m)
 static std::wstring About(double m)     // start of a sentence: "About 34 min", "Less than 1 min"
 {
     return m < 1 ? std::wstring(L"Less than 1 min") : L"About " + Minutes(m);
+}
+
+// The measured run: "19 min at 96 W"
+static std::wstring Lasted(const UpsData &d)
+{
+    return Minutes(d.lastRunMinutes + 0.5) + Fmt(L" at %.0f W", d.lastRunWatts);
 }
 
 static std::wstring Duration(long long s)
@@ -123,6 +129,11 @@ static Condition Judge(const UpsData &d)
     return d.testing ? Testing : Mains;
 }
 
+static bool CanMeasure(const UpsData &d)
+{
+    return d.answering && !d.powerFailed && !d.testing && !d.turnOffSet;
+}
+
 static Tone ToneOf(Condition c)
 {
     return c == NoAnswer ? Grey : c == Mains ? Green : c == OnBattery || c == Testing ? Yellow : Red;
@@ -153,10 +164,10 @@ class SettingsWindow : public Window
 public:
     SettingsWindow(UpsMonitor &monitor) : ups(monitor), data(monitor.Data()), nutRunning(NutIsRunning()), newBattery(false) {}
 
-    void Run(HWND owner)
+    int Run(HWND owner)         // IdMeasure = the user wants to measure the battery
     {
-        if (!Create(owner, L"Settings", 372, 400, false, 0))
-            return;
+        if (!Create(owner, L"Settings", 372, 427, false, 0))
+            return IDCANCEL;
         start = AddButton(1001, L"Start with Windows, in the notification area", CheckBox, 12, 10, 340, 17);
         messages = AddButton(1002, L"Show a message when the power fails or returns", CheckBox, 12, 30, 340, 17);
         SetChecked(start, AutostartOn());
@@ -173,17 +184,19 @@ public:
 
         capacity = AddEdit(1020, Fmt(L"%.1f", g_config.blockAh), 118, 184, 40);
         recharge = AddEdit(1021, Fmt(L"%.1f", g_config.chargeHours), 264, 184, 40);
-        AddButton(1022, L"New batteries fitted...", PushButton, 226, 212, 122, 23);
+        measure = AddButton(IdMeasure, L"Measure...", PushButton, 226, 212, 122, 23);
+        AddButton(1022, L"New batteries fitted...", PushButton, 226, 239, 122, 23);
 
-        usb = AddButton(1030, nutRunning ? L"Switch NUT off..." : L"Restart USB port", PushButton, 226, 284, 122, 23);
-        ask = AddButton(1031, L"Ask the UPS...", PushButton, 226, 311, 122, 23);
+        usb = AddButton(1030, nutRunning ? L"Switch NUT off..." : L"Restart USB port", PushButton, 226, 311, 122, 23);
+        ask = AddButton(1031, L"Ask the UPS...", PushButton, 226, 338, 122, 23);
 
-        AddButton(1040, L"Open log", PushButton, 10, 366, 84, 23);
-        AddButton(IDOK, L"OK", PushButton, 188, 366, 84, 23);
-        AddButton(IDCANCEL, L"Cancel", PushButton, 278, 366, 84, 23);
+        AddButton(1040, L"Open log", PushButton, 10, 393, 84, 23);
+        AddButton(IDOK, L"OK", PushButton, 188, 393, 84, 23);
+        AddButton(IDCANCEL, L"Cancel", PushButton, 278, 393, 84, 23);
         SetDefault(IDOK);
+        Update();
         SetTimer(hwnd, 1, 1000, NULL);
-        RunModal(owner);
+        return RunModal(owner);
     }
 
 protected:
@@ -192,9 +205,16 @@ protected:
         if (m != WM_TIMER)
             return false;
         data = ups.Data();
-        EnableWindow(ask, data.answering && !data.asking);
+        Update();
         Redraw();
         return true;
+    }
+
+    void Update()
+    {
+        EnableWindow(ask, data.answering && !data.asking);
+        EnableWindow(measure, CanMeasure(data));
+        EnableWindow(capacity, !data.learned || newBattery);    // a measured time does not depend on it
     }
 
     void Paint(HDC dc)
@@ -204,23 +224,25 @@ protected:
         Text(dc, R(22, 132, 40, 21), L"when", font, Black, left);
         Text(dc, R(100, 132, 250, 21), L"minutes are left, or the UPS says \"low\"", font, Black, left);
 
-        GroupBox(dc, R(10, 166, 352, 78), L"Battery, for the time estimate", font, Px());
+        GroupBox(dc, R(10, 166, 352, 105), L"Battery, for the time estimate", font, Px());
         Text(dc, R(22, 184, 96, 21), L"One battery, Ah:", font, Black, left);
         Text(dc, R(172, 184, 92, 21), L"Recharge, hours:", font, Black, left);
         std::wstring run = newBattery ? L"Will be measured anew."
-            : data.learned ? L"Measured: " + Minutes(data.lastRunMinutes) + Fmt(L" at %.0f W", data.lastRunWatts)
+            : data.learned ? L"Measured: " + Lasted(data)
             : L"Not measured yet: first estimate.";
         Text(dc, R(22, 212, 200, 23), run, font, Black, left);
+        Text(dc, R(22, 239, 200, 23), data.learned && !newBattery ? L"Measured, so the Ah is not needed."
+             : L"Ah not known? Leave 7 and measure.", font, Black, left);
 
-        GroupBox(dc, R(10, 250, 352, 93), L"Connection", font, Px());
+        GroupBox(dc, R(10, 277, 352, 93), L"Connection", font, Px());
         std::wstring line = data.answering ? data.connection : data.problem.empty() ? L"No answer from the UPS." : data.problem;
-        Text(dc, R(22, 266, 330, 15), line, font, Black, left | DT_END_ELLIPSIS);
-        Text(dc, R(22, 284, 200, 23), Fmt(L"Repaired since start: %d", data.repairs), font, Black, left);
-        Text(dc, R(22, 311, 200, 23), data.asking ? L"Asking, this takes half a minute..." : L"Everything the UPS can tell:", font, Black, left);
+        Text(dc, R(22, 293, 330, 15), line, font, Black, left | DT_END_ELLIPSIS);
+        Text(dc, R(22, 311, 200, 23), Fmt(L"Repaired since start: %d", data.repairs), font, Black, left);
+        Text(dc, R(22, 338, 200, 23), data.asking ? L"Asking, this takes half a minute..." : L"Everything the UPS can tell:", font, Black, left);
 
-        Text(dc, R(100, 366, 84, 23), L"Version " APP_VERSION, font, Shadow, left);
+        Text(dc, R(100, 393, 84, 23), L"Version " APP_VERSION, font, Shadow, left);
         // line above the buttons
-        RECT l = R(10, 353, 352, 0);
+        RECT l = R(10, 380, 352, 0);
         Fill(dc, l.left, l.top, l.right - l.left, Px(), Shadow);
         Fill(dc, l.left, l.top + Px(), l.right - l.left, Px(), White);
     }
@@ -248,7 +270,8 @@ protected:
     void Command(int id)
     {
         switch (id) {
-        case IDOK: {
+        case IDOK:
+        case IdMeasure: {
             double left = 0, ah = 0, hours = 0;
             if (!ReadNumber(minutes, 1, 60, left) || !ReadNumber(capacity, 1, 300, ah) || !ReadNumber(recharge, 0.5, 100, hours))
                 return;
@@ -265,7 +288,7 @@ protected:
             ups.SettingsChanged();
             if (newBattery)
                 ups.NewBattery();
-            EndModal(IDOK);
+            EndModal(id);
             break;
         }
         case IDCANCEL:
@@ -275,6 +298,7 @@ protected:
             if (ShowBox(hwnd, L"New batteries", L"Forget the measured run time and start again with full, new batteries?",
                         QuestionIcon, L"Yes", L"No", 2) == 1) {
                 newBattery = true;
+                Update();
                 Redraw();
             }
             break;
@@ -323,7 +347,7 @@ private:
     UpsMonitor &ups;
     UpsData data;
     bool nutRunning, newBattery;
-    HWND start, messages, action[3], minutes, capacity, recharge, usb, ask;
+    HWND start, messages, action[3], minutes, capacity, recharge, measure, usb, ask;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -428,13 +452,180 @@ private:
 };
 
 // ---------------------------------------------------------------------------------------------
+// Measuring the battery: a small window that says what to do next
+
+class MeasureWindow : public Window
+{
+public:
+    bool closed;                // the main window then deletes it
+
+    MeasureWindow(UpsMonitor &monitor) : closed(false), ups(monitor), step(Asking), byItself(false), before(0), began(0),
+                                         beeps(0), button(NULL) {}
+
+    bool Open(HWND nextTo)
+    {
+        if (!Create(NULL, L"Measure the battery", 344, 112, false, WS_EX_APPWINDOW))
+            return false;
+        button = AddButton(IDCANCEL, L"Cancel", PushButton, 249, 79, 84, 23);
+        SetDefault(IDCANCEL);
+        data = ups.Data();
+        before = data.lastRunTime;
+        Log(L"Measuring the battery");
+        ups.Measuring(true);
+        ups.Command(FullTest);          // a UPS that can do this by itself does not have to be unplugged
+        Show(nextTo);
+        return true;
+    }
+
+    bool Busy() const { return !closed && step < PlugIn; }
+
+    void TestAnswer(CommandResult result)
+    {
+        if (step != Asking)
+            return;
+        byItself = result == CommandDone && !data.powerFailed;
+        GoTo(byItself || data.powerFailed ? Running : Unplug);
+    }
+
+    void NewData(const UpsData &d)
+    {
+        data = d;
+        bool onBattery = data.powerFailed || data.testing;
+        if (Busy() && data.lastRunTime != before)
+            GoTo(data.powerFailed ? PlugIn : Done);
+        else if (!data.answering)
+            ;                           // the app reconnects by itself, the battery goes on meanwhile
+        else if (step == Unplug && data.powerFailed)
+            GoTo(Running);
+        else if (step == Running && !onBattery)
+            GoTo(byItself && (long long)time(NULL) - began < 60 ? Unplug : Stopped);    // Unplug: it was only a short test
+        else if (step == PlugIn && !data.powerFailed)
+            GoTo(Done);
+        if (data.answering && data.powerFailed)
+            byItself = false;           // unplugged, or a real power cut
+        Redraw();
+    }
+
+    void Tick()                         // every second
+    {
+        if (step == PlugIn && beeps++ % 3 == 0)
+            MessageBeep(MB_ICONWARNING);
+        if (step == Unplug || step == PlugIn)
+            ToFront();
+        Redraw();
+    }
+
+    // On top of other windows while there is something to do or to read, without taking the keyboard
+    void ToFront()
+    {
+        bool stay = step == Unplug || step >= PlugIn;
+        SetWindowPos(hwnd, stay ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    void Finish()
+    {
+        if (Busy()) {
+            Log(L"Measuring stopped by the user");
+            if (byItself)
+                ups.Command(StopTest);
+        }
+        ups.Measuring(false);
+        closed = true;
+        ShowWindow(hwnd, SW_HIDE);
+    }
+
+protected:
+    void Command(int) { Finish(); }
+    void CloseClicked() { Finish(); }
+
+    void Paint(HDC dc)
+    {
+        MessageIcon(dc, S(11), S(12), S(32), step == Unplug || step == PlugIn ? WarningIcon : InfoIcon);
+        std::wstring title, text;
+        switch (step) {
+        case Asking:
+            title = L"One moment";
+            text = L"Asking the UPS whether it can do this without being unplugged.";
+            break;
+        case Unplug:
+            title = L"Pull the UPS plug out of the wall now";
+            text = L"Leave the USB cable in and the PC on.";
+            break;
+        case Running:
+            title = L"Measuring, " + Clock((long long)time(NULL) - began);
+            if (!data.answering)
+                text = L"No answer from the UPS at the moment. The app reconnects by itself.";
+            else
+                text = (byItself ? L"The UPS runs on battery by itself and goes back to mains when the battery is low. "
+                                 : L"Leave the UPS unplugged until this window tells you to plug it in again. ")
+                       + About(data.minutesLeft) + L" to go.";
+            break;
+        case PlugIn:
+            title = L"Plug the UPS into the wall again now";
+            text = L"The battery is almost empty. It lasted " + Lasted(data) + L".";
+            break;
+        case Done:
+            title = L"The battery lasts " + Lasted(data);
+            text = Compared() + L" The app uses this time from now on.";
+            break;
+        case Stopped:
+            title = L"Not measured";
+            text = L"The UPS got mains power again before the battery was low. Measure again when the battery is full.";
+            break;
+        }
+        Text(dc, R(56, 12, 278, 15), title, bold, Black, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        Text(dc, R(56, 30, 278, 44), text, font, Black, DT_LEFT | DT_WORDBREAK);
+    }
+
+private:
+    enum Step { Asking, Unplug, Running, PlugIn, Done, Stopped };
+
+    std::wstring Compared() const
+    {
+        std::wstring standard = Fmt(L"new %g Ah batteries", g_config.blockAh);
+        if (data.ofNew >= 120)
+            return L"That is more than " + standard + L" give, larger ones may be installed.";
+        if (data.ofNew >= 90)
+            return L"That is as good as " + standard + L".";
+        std::wstring part = Fmt(L"That is about %.0f %% of ", data.ofNew) + standard + L".";
+        return data.ofNew < 50 ? part + L" They are worn out." : part;
+    }
+
+    void GoTo(Step s)
+    {
+        step = s;
+        if (s == Running)
+            began = data.powerFailed && data.cutStart ? data.cutStart : (long long)time(NULL);
+        if (s >= PlugIn)
+            ups.Measuring(false);
+        SetButtonText(button, s < Running ? L"Cancel" : s == Running ? L"Stop" : L"OK");
+        if (s == Running)
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        else
+            MessageBeep(s == Done ? MB_ICONINFORMATION : MB_ICONWARNING);
+        ToFront();
+        beeps = 1;
+        Redraw();
+    }
+
+    UpsMonitor &ups;
+    UpsData data;
+    Step step;
+    bool byItself;              // the UPS runs a test, it is not unplugged
+    long long before;           // time of the measurement before this one
+    long long began;
+    int beeps;
+    HWND button;
+};
+
+// ---------------------------------------------------------------------------------------------
 // Main window
 
 class MainWindow : public Window
 {
 public:
-    MainWindow() : condition(NoAnswer), trayAdded(false), trayIcon(NULL), titleIcon(NULL), bigIcon(NULL), countdown(NULL),
-                   countdownOver(false), shutdownAfterTurnOff(false), quitting(false), lowTold(false), replugTold(false),
+    MainWindow() : condition(NoAnswer), trayAdded(false), trayIcon(NULL), titleIcon(NULL), bigIcon(NULL), countdown(NULL), measure(NULL),
+                   countdownOver(false), shutdownAfterTurnOff(false), quitting(false), lowTold(false), replugTold(false), measuredTold(false),
                    balloonRestarts(false), started(0), lastTick(0), lastLook(-1), lastTrayLook(-1) {}
 
     bool Open(bool toTray)
@@ -525,9 +716,12 @@ protected:
         Row(dc, 8, y, 0, L"Voltage", ok ? Value(d.batteryVolts, L"%.1f V") : NoValue);
         Row(dc, 8, y, 1, L"Rated voltage", Value(d.ratedBattery, L"%.0f V"));
         Row(dc, 8, y, 2, L"Charge, estimated", ok ? Fmt(L"%.0f %%", d.charge) : NoValue);
-        Row(dc, 8, y, 3, L"Charge, by UPS", ok ? Value(d.upsCharge, L"%.0f %%") : NoValue);
+        if (ok && !std::isnan(d.upsCharge))
+            Row(dc, 8, y, 3, L"Charge, by UPS", Fmt(L"%.0f %%", d.upsCharge));
+        else                                        // most of these UPSes do not tell their charge
+            Row(dc, 8, y, 3, L"Compared to new", d.learned ? Value(d.ofNew, L"%.0f %%") : L"not measured");
         Row(dc, 8, y, 4, L"Full again in", !ok || cut || d.testing ? NoValue : d.charge >= 99.5 ? L"full" : Minutes(d.minutesToFull));
-        Row(dc, 8, y, 5, L"Full run", d.learned ? Minutes(d.lastRunMinutes) + Fmt(L" at %.0f W", d.lastRunWatts) : L"not measured");
+        Row(dc, 8, y, 5, L"Full run", d.learned ? Lasted(d) : L"not measured");
 
         Group(dc, 216, y, L"UPS");
         Row(dc, 216, y, 0, L"Model", d.model.empty() ? L"not reported" : d.model);
@@ -552,9 +746,9 @@ protected:
             bool can = data.answering;
             std::vector<MenuItem> items;
             MenuItem quick = { IdQuickTest, L"Quick test, 10 seconds", can && !data.testing && !data.powerFailed, false };
-            MenuItem full = { IdFullTest, L"Full test, until the battery is low...", can && !data.testing && !data.powerFailed, false };
+            MenuItem full = { IdMeasure, L"Measure the battery...", CanMeasure(data) && !measure, false };
             MenuItem line = { 0, L"", false, false };
-            MenuItem stop = { IdStopTest, L"Stop the test", can && data.testing, false };
+            MenuItem stop = { IdStopTest, L"Stop", Measuring() || (can && data.testing), false };
             items.push_back(quick);
             items.push_back(full);
             items.push_back(line);
@@ -569,15 +763,14 @@ protected:
         case IdQuickTest:
             ups.Command(QuickTest);
             break;
-        case IdFullTest:
-            if (ShowBox(hwnd, L"Full battery test", L"The UPS will run on battery until the battery is low, about "
-                        + Minutes(data.minutesLeft) + L" at this load. This measures the real battery time.\n\n"
-                        L"Afterwards the battery needs several hours to charge. Do not start it when a power cut is expected.",
-                        QuestionIcon, L"Start", L"Cancel", 2) == 1)
-                ups.Command(FullTest);
+        case IdMeasure:
+            Measure();
             break;
         case IdStopTest:
-            ups.Command(StopTest);
+            if (Measuring())
+                measure->Finish();
+            else
+                ups.Command(StopTest);
             break;
         case IdBeeper:
             ups.Command(ToggleBeeper);
@@ -595,8 +788,10 @@ protected:
             break;
         case IdSettings: {
             SettingsWindow w(ups);
-            w.Run(hwnd);
+            int result = w.Run(hwnd);
             NewData();
+            if (result == IdMeasure)
+                Measure();
             break;
         }
         }
@@ -659,6 +854,13 @@ protected:
                     UpdateTray();
                 if (IsWindowVisible(hwnd))
                     Redraw();
+                if (measure && measure->closed) {
+                    delete measure;
+                    measure = NULL;
+                    NewData();
+                } else if (measure) {
+                    measure->Tick();
+                }
                 Countdown();
             } else if (w == TimerForce) {
                 KillTimer(hwnd, TimerForce);
@@ -709,7 +911,7 @@ private:
         switch (condition) {
         case NoAnswer:   return data.lastAnswer == 0 && GetTickCount64() - started < 12000 ? L"Looking for the UPS..." : L"No answer from the UPS";
         case Mains:      return L"Mains power OK";
-        case Testing:    return L"Battery test running";
+        case Testing:    return Measuring() ? L"Measuring the battery" : L"Battery test running";
         case OnBattery:  return L"Running on battery";
         case BatteryLow: return L"Battery almost empty";
         case Overload:   return L"Overload";
@@ -741,7 +943,8 @@ private:
             return s + Fmt(L"The battery is charging, %.0f %%, full in about ", d.charge) + Minutes(d.minutesToFull) + L".";
         }
         case Testing:
-            return L"The UPS runs on battery to test it. Mains power is there.";
+            return d.powerFailed ? L"Leave the UPS unplugged until the app tells you to plug it in."
+                                 : L"The UPS runs on battery to test it. Mains power is there.";
         case OnBattery:
             return L"The power failed at " + When(d.cutStart) + L". " + About(d.minutesLeft) + L" left.";
         case BatteryLow:
@@ -765,7 +968,7 @@ private:
             return L"Mains power OK, " + Value(d.inputVolts, L"%.0f V") + L"\n"
                 + (d.charge >= 99.5 ? std::wstring(L"Battery charged") : Fmt(L"Battery charging, %.0f %%", d.charge)) + L"\n" + load;
         case Testing:
-            return L"Battery test running\n" + About(d.minutesLeft) + Fmt(L" left, %.0f %%\n", d.charge) + load;
+            return Headline() + L"\n" + About(d.minutesLeft) + Fmt(L" left, %.0f %%\n", d.charge) + load;
         case OnBattery:
             return L"ON BATTERY\n" + About(d.minutesLeft) + Fmt(L" left, %.0f %%\n", d.charge) + load;
         case BatteryLow:
@@ -795,7 +998,11 @@ private:
             return;
         UpsData before = data;
         data = ups.Data();
+        if (measure && !measure->closed)
+            measure->NewData(data);
         condition = Judge(data);
+        if (Measuring() && (condition == OnBattery || condition == BatteryLow))
+            condition = Testing;
         UpdateLook();
         UpdateTray();
         if (IsWindowVisible(hwnd))
@@ -804,7 +1011,10 @@ private:
         if (data.answering && before.lastAnswer) {
             if (data.powerFailed && !before.powerFailed) {
                 countdownOver = lowTold = false;
-                Tell(L"The power failed", L"Running on battery. " + About(data.minutesLeft) + L" left.", NIIF_WARNING);
+                if (!measure)
+                    Tell(L"The power failed", L"Running on battery. " + About(data.minutesLeft) + L" left.", NIIF_WARNING);
+            } else if (measure) {
+                ;                           // its window says everything
             } else if (!data.powerFailed && before.powerFailed) {
                 Tell(L"The power is back", L"It was off for " + Duration(data.lastCutSeconds) + L". The battery is charging.", NIIF_INFO);
             } else if (!data.testing && before.testing && !data.powerFailed) {
@@ -812,9 +1022,13 @@ private:
                      : L"The UPS reports no fault.", data.fault ? NIIF_WARNING : NIIF_INFO);
             }
         }
-        if (condition == BatteryLow && !lowTold && before.powerFailed) {
+        if (condition == BatteryLow && !lowTold && before.powerFailed && !measure) {
             lowTold = true;
             Tell(L"UPS battery almost empty", About(data.minutesLeft) + L" left. Save your work.", NIIF_WARNING);
+        }
+        if (data.measuredAtStart && !measuredTold) {
+            measuredTold = true;
+            Tell(L"The battery ran empty last time", L"It lasted " + Lasted(data) + L". The app uses this time from now on.", NIIF_INFO);
         }
         if (data.needsReplug && !replugTold) {
             balloonRestarts = replugTold = true;
@@ -823,6 +1037,38 @@ private:
             replugTold = balloonRestarts = false;
         }
         Countdown();
+    }
+
+    bool Measuring() const { return measure && measure->Busy(); }
+
+    void Measure()
+    {
+        if (measure) {
+            if (!measure->closed)
+                measure->ToFront();
+            return;
+        }
+        if (!CanMeasure(data))
+            return;
+        if (data.charge < 95) {
+            ShowBox(hwnd, L"Measure the battery", L"The battery has to be full for this. It is charged in about "
+                    + Minutes(data.minutesToFull) + L".", InfoIcon, L"OK");
+            return;
+        }
+        if (ShowBox(hwnd, L"Measure the battery",
+                L"This shows how long the battery really lasts. You do not have to know which batteries are installed.\n\n"
+                L"1. Save and close your work. A worn battery can stop without a warning.\n"
+                L"2. Click Start, then pull the UPS plug out of the wall. Leave the USB cable in.\n"
+                L"3. Stay near the PC. The app tells you when to plug the UPS in again, after about "
+                + Minutes(data.minutesLeft) + L" or less.\n\n"
+                L"The battery then needs several hours to charge. Do not start when a power cut is expected.",
+                InfoIcon, L"Start", L"Cancel", 2) != 1 || measure)
+            return;
+        measure = new MeasureWindow(ups);
+        if (!measure->Open(hwnd)) {
+            delete measure;
+            measure = NULL;
+        }
     }
 
     void UpdateLook()
@@ -857,6 +1103,12 @@ private:
                 Log(L"Windows refused to shut down, error %lu", GetLastError());
             return;
         }
+        if (command == FullTest) {
+            if (measure)
+                measure->TestAnswer(result);
+            NewData();
+            return;
+        }
         if (result == CommandDone)
             return;
         ShowUp();
@@ -869,7 +1121,7 @@ private:
         const wchar_t *text = L"The UPS does not know this command.";
         if (result == CommandNotSent)
             text = L"The command did not reach the UPS. Try again when it answers.";
-        else if (command == QuickTest || command == FullTest)
+        else if (command == QuickTest)
             text = L"The UPS did not start the test. This model may not be able to do it over USB.";
         else if (command == StopTest)
             text = L"The UPS still reports a running test.";
@@ -1020,6 +1272,8 @@ private:
         }
         delete countdown;
         countdown = NULL;
+        delete measure;
+        measure = NULL;
         DestroyWindow(hwnd);
     }
 
@@ -1041,7 +1295,7 @@ private:
     void Countdown()
     {
         bool low = data.answering && data.powerFailed && (data.batteryLow || data.minutesLeft < g_config.lowMinutes)
-            && time(NULL) - data.cutStart >= 20;
+            && time(NULL) - data.cutStart >= 20 && !Measuring();
         if (!countdown) {
             if (low && !countdownOver && g_config.lowAction != ActionNone) {
                 countdown = new CountdownWindow();
@@ -1089,7 +1343,8 @@ private:
     HICON trayIcon, titleIcon, bigIcon;
     HWND test, beeper, turnOff;
     CountdownWindow *countdown;
-    bool countdownOver, shutdownAfterTurnOff, quitting, lowTold, replugTold, balloonRestarts;
+    MeasureWindow *measure;
+    bool countdownOver, shutdownAfterTurnOff, quitting, lowTold, replugTold, measuredTold, balloonRestarts;
     ULONGLONG started, lastTick;
     int lastLook, lastTrayLook;
     std::wstring lastTrayText;

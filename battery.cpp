@@ -10,6 +10,7 @@ static const double InverterEfficiency = 0.80;
 static const double InverterOwnWatts   = 25.0;
 
 static const double ChargeAtLowSignal  = 0.07;      // what is still left when the UPS says "battery low"
+static const double ChargeAtLowVoltage = 0.035;     // here a measurement ends when the UPS did not say it
 
 // CSB GP1272 (12 V, 7.2 Ah), constant power to 10.02 V at 25 C: watts per battery, minutes.
 static const double Curve[][2] = {
@@ -32,7 +33,7 @@ static double Clamp(double v, double lo, double hi)
 BatteryModel::BatteryModel()
     : ratedWatts(600), blockAh(7.0), blocks(2), chargeHours(6.6),
       factor(DefaultFactor), learned(false), lastRunMinutes(0), lastRunWatts(0), lastRunTime(0),
-      charge(1.0), load(-1), voltCharge(1.0), discharging(false), runFactor(DefaultFactor),
+      measuring(false), charge(1.0), load(-1), voltCharge(1.0), discharging(false), runFactor(DefaultFactor),
       runFinished(false), refTaken(false), refUsed(0), refVoltCharge(1.0)
 {
     run.startCharge = 1.0;
@@ -187,6 +188,11 @@ bool BatteryModel::Update(double seconds, bool onBattery, double loadPercent, do
     bool measuredNow = batteryLow && run.seconds >= 30 && FinishRun(ChargeAtLowSignal, now);
     if (batteryLow && charge > ChargeAtLowSignal)
         charge = ChargeAtLowSignal;
+    if (measuring && !runFinished && refTaken && voltCharge < ChargeAtLowVoltage) {
+        measuredNow = FinishRun(ChargeAtLowVoltage, now);
+        if (charge > ChargeAtLowVoltage)
+            charge = ChargeAtLowVoltage;
+    }
     charge = Clamp(charge, 0.0, 1.0);
     return measuredNow;
 }
@@ -200,8 +206,9 @@ bool BatteryModel::FinishRun(double chargeLeft, long long now)
         return false;               // started half empty: too vague to measure anything
 
     double real = Clamp(run.used / (run.startCharge - chargeLeft), 0.02, 2.0);
-    // The fuller the battery was, the more this run counts against what was known before.
-    factor = learned ? factor + (real - factor) * 0.6 * run.startCharge : real;
+    // The fuller the battery was, the more this run counts against what was known before. A run that was
+    // made to measure the battery replaces it.
+    factor = learned && !measuring ? factor + (real - factor) * 0.6 * run.startCharge : real;
     runFactor = real;
     learned = true;
     lastRunMinutes = run.seconds / 60.0;

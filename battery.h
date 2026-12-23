@@ -27,6 +27,8 @@ public:
     double lastRunWatts;    // ... and at what average load
     long long lastRunTime;  // when it ended (time_t), 0 = never
 
+    bool   measuring;       // the user runs the battery down on purpose to measure it
+
     // Charge, 0 to 1.
     double charge;
 

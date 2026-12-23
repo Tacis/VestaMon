@@ -1,4 +1,4 @@
-Vesta UPS Monitor 1.0
+Vesta UPS Monitor 1.1
 =====================
 
 Shows and controls an FSP Vesta 1000 on 64-bit Windows 11.
@@ -29,10 +29,17 @@ To end it, right-click the icon and choose Close.
 
 TIME ON BATTERY
 
-The UPS reports only voltage and load, so the time is an estimate. It starts from
-published figures for this model: about 24 minutes at 100 W. During a power cut it
-is corrected by the battery voltage. Once the battery has run down, the app uses the
-time that it measured itself.
+You do not have to know which batteries are installed. The UPS does not tell it, but the
+app can measure how long they last: "Battery test", "Measure the battery...".
+
+1. Wait until the battery is full, and choose a time when no power cut is expected.
+2. Save and close your work. A worn battery can stop without a warning.
+3. Click Start and pull the UPS plug out of the wall. Leave the USB cable in.
+4. Plug the UPS in again when the app tells you.
+
+Until then the time is an estimate. It starts from published figures for this model: about
+24 minutes at 100 W. During a power cut it is corrected by the battery voltage. A power
+cut that runs the battery down counts as a measurement too.
 
 After fitting new batteries: Settings, "New batteries fitted...".
 
@@ -69,6 +76,11 @@ GOING BACK TO NUT
 
 Close the app. Open Windows Services, find "Network UPS Tools", set the startup type
 to Automatic and start it.
+
+
+NEW VERSION
+
+Close the app (right-click the icon, Close), then replace VestaMon.exe. Your settings stay.
 
 
 FILES

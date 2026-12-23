@@ -39,6 +39,8 @@ struct UpsData
     bool   learned;
     double lastRunMinutes, lastRunWatts;
     long long lastRunTime;
+    double ofNew;               // the measured run time, % of that of new batteries
+    bool   measuredAtStart;     // the PC had lost its power in the last run on battery, which gave a measurement
 };
 
 enum UpsCommand { QuickTest, FullTest, StopTest, ToggleBeeper, TurnOff, CancelTurnOff };
@@ -63,6 +65,7 @@ public:
     void SettingsChanged();
     void NewBattery();
     void AskEverything();               // sends every known question (no commands) and saves the answers
+    void Measuring(bool on);            // the user runs the battery down to measure it: watch closely
 
 private:
     enum Answer { AnswerOk, AnswerNone, AnswerBroken };
@@ -94,7 +97,7 @@ private:
     CRITICAL_SECTION lock;              // guards shared, requests and the flags below
     UpsData shared;
     std::deque<Request> requests;
-    bool   settingsChanged, newBattery, askEverything;
+    bool   settingsChanged, newBattery, askEverything, measuring;
 
     // used by the thread only
     UpsData      cur;

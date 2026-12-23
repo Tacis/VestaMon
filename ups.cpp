@@ -18,12 +18,12 @@ UpsData::UpsData()
       turnOffSet(false), beeper(true), beeperChanging(false), ratedVolts(None), ratedAmps(None), ratedBattery(None), ratedHertz(None),
       upsCharge(None), upsMinutes(None), inputHertz(None), rangeLow(162), rangeHigh(290), charge(None),
       minutesLeft(None), minutesToFull(None), cutStart(0), lastCutStart(0), lastCutSeconds(0), learned(false),
-      lastRunMinutes(0), lastRunWatts(0), lastRunTime(0)
+      lastRunMinutes(0), lastRunWatts(0), lastRunTime(0), ofNew(None), measuredAtStart(false)
 {
 }
 
 UpsMonitor::UpsMonitor()
-    : thread(NULL), window(NULL), message(0), settingsChanged(false), newBattery(false), askEverything(false), link(NULL),
+    : thread(NULL), window(NULL), message(0), settingsChanged(false), newBattery(false), askEverything(false), measuring(false), link(NULL),
       batteryStarted(false), lastUpdate(0), lastGood(0), lastExtras(0), lastSave(0), brokenSince(0),
       voltsFactor(1), knowsQI(false), knowsQBV(false), wasFailed(false), wasTesting(false), fullTest(false), badReads(0),
       repairStep(0), throughLibusb(false), leftovers(true), savedCharge(-1)
@@ -137,6 +137,14 @@ void UpsMonitor::AskEverything()
     Wake();
 }
 
+void UpsMonitor::Measuring(bool on)
+{
+    EnterCriticalSection(&lock);
+    measuring = on;
+    LeaveCriticalSection(&lock);
+    Wake();
+}
+
 static void StoreMeasured(const BatteryModel &b)
 {
     g_config.factor = b.factor;
@@ -183,6 +191,7 @@ DWORD UpsMonitor::Step()
     EnterCriticalSection(&lock);
     bool reload = settingsChanged, fresh = newBattery, ask = askEverything;
     settingsChanged = newBattery = askEverything = false;
+    battery.measuring = measuring;
     std::deque<Request> todo;
     todo.swap(requests);
     LeaveCriticalSection(&lock);
@@ -225,7 +234,7 @@ DWORD UpsMonitor::Step()
         CheckPending();
         if (pending.active)
             return 1000;
-        return cur.powerFailed || cur.testing ? 2000 : g_config.pollSeconds * 1000;
+        return cur.powerFailed || cur.testing || battery.measuring ? 2000 : g_config.pollSeconds * 1000;
     }
 
     if (badReads++ == 0)
@@ -589,7 +598,7 @@ void UpsMonitor::NewReadings()
                     battery.run.used = saved.runUsed;
                     battery.run.seconds = saved.runSeconds;
                     battery.run.wattSeconds = saved.runWattSeconds;
-                    measured = battery.FinishRun(0, saved.time);
+                    measured = cur.measuredAtStart = battery.FinishRun(0, saved.time);
                 }
             }
         }
@@ -641,6 +650,7 @@ void UpsMonitor::NewReadings()
     cur.lastRunMinutes = battery.lastRunMinutes;
     cur.lastRunWatts = battery.lastRunWatts;
     cur.lastRunTime = battery.lastRunTime;
+    cur.ofNew = battery.learned ? battery.factor / BatteryModel::DefaultFactor * 100.0 : None;
     Remember(changed);
 }
 
