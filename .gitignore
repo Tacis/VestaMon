@@ -1,0 +1,5 @@
+# What Visual Studio makes
+.vs/
+bin/
+obj/
+*.user
