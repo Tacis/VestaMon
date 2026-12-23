@@ -1,0 +1,4 @@
+# Line ends as Visual Studio on Windows expects them
+* text=auto eol=crlf
+*.ico binary
+*.png binary
