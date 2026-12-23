@@ -17,15 +17,15 @@ UpsData::UpsData()
       temperature(None), powerFailed(false), batteryLow(false), avr(false), fault(false), testing(false),
       turnOffSet(false), beeper(true), beeperChanging(false), ratedVolts(None), ratedAmps(None), ratedBattery(None), ratedHertz(None),
       upsCharge(None), upsMinutes(None), inputHertz(None), rangeLow(162), rangeHigh(290), charge(None),
-      minutesLeft(None), minutesToFull(None), cutStart(0), lastCutStart(0), lastCutSeconds(0), learned(false),
-      lastRunMinutes(0), lastRunWatts(0), lastRunTime(0), ofNew(None), measuredAtStart(false)
+      minutesLeft(None), minutesToFull(None), outageStart(0), lastOutageStart(0), lastOutageSeconds(0), lessons(0), lastLesson(0),
+      fullMinutes(None), watts(None), lastRunMinutes(0), lastRunWatts(0), ofNew(None), emptyAtStart(false)
 {
 }
 
 UpsMonitor::UpsMonitor()
-    : thread(NULL), window(NULL), message(0), settingsChanged(false), newBattery(false), askEverything(false), measuring(false), link(NULL),
+    : thread(NULL), window(NULL), message(0), settingsChanged(false), newBattery(false), askEverything(false), link(NULL),
       batteryStarted(false), lastUpdate(0), lastGood(0), lastExtras(0), lastSave(0), brokenSince(0),
-      voltsFactor(1), knowsQI(false), knowsQBV(false), wasFailed(false), wasTesting(false), fullTest(false), badReads(0),
+      voltsFactor(1), knowsQI(false), knowsQBV(false), wasFailed(false), badReads(0),
       repairStep(0), throughLibusb(false), leftovers(true), savedCharge(-1)
 {
     ZeroMemory(&pending, sizeof(pending));
@@ -56,8 +56,8 @@ void UpsMonitor::Start(HWND w, UINT m)
     LoadBatterySettings();
     SavedState saved;
     if (LoadState(saved)) {
-        cur.lastCutStart = saved.lastCutStart;
-        cur.lastCutSeconds = saved.lastCutSeconds;
+        cur.lastOutageStart = saved.lastOutageStart;
+        cur.lastOutageSeconds = saved.lastOutageSeconds;
     }
     shared = cur;
     thread = CreateThread(NULL, 0, ThreadProc, this, 0, NULL);
@@ -137,22 +137,18 @@ void UpsMonitor::AskEverything()
     Wake();
 }
 
-void UpsMonitor::Measuring(bool on)
+// Keeps what the outages have taught.
+void UpsMonitor::StoreLessons(const wchar_t *how)
 {
-    EnterCriticalSection(&lock);
-    measuring = on;
-    LeaveCriticalSection(&lock);
-    Wake();
-}
-
-static void StoreMeasured(const BatteryModel &b)
-{
-    g_config.factor = b.factor;
-    g_config.learned = b.learned;
-    g_config.lastRunMinutes = b.lastRunMinutes;
-    g_config.lastRunWatts = b.lastRunWatts;
-    g_config.lastRunTime = b.lastRunTime;
-    SaveConfig();
+    g_config.factor = battery.factor;
+    g_config.spread = battery.spread;
+    g_config.lessons = battery.lessons;
+    g_config.lastLesson = battery.lastLesson;
+    g_config.lastRunMinutes = battery.lastRunMinutes;
+    g_config.lastRunWatts = battery.lastRunWatts;
+    g_config.lastRunTime = battery.lastRunTime;
+    SaveLessons();
+    Log(L"%ls: factor %.2f +/- %.0f %%, lesson %d", how, battery.factor, battery.spread * 100, battery.lessons);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -174,6 +170,8 @@ void UpsMonitor::Run()
             break;
     } while (WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0);
     CloseLink();
+    if (battery.EndRun((long long)time(NULL)))      // the app closes in the middle of an outage
+        StoreLessons(L"Learned from the outage so far");
     battery.run.seconds = 0;            // closed in the normal way: this run does not end with a power loss
     Remember(true);
 }
@@ -191,7 +189,6 @@ DWORD UpsMonitor::Step()
     EnterCriticalSection(&lock);
     bool reload = settingsChanged, fresh = newBattery, ask = askEverything;
     settingsChanged = newBattery = askEverything = false;
-    battery.measuring = measuring;
     std::deque<Request> todo;
     todo.swap(requests);
     LeaveCriticalSection(&lock);
@@ -199,10 +196,9 @@ DWORD UpsMonitor::Step()
     if (reload)
         LoadBatterySettings();
     if (fresh) {
-        battery.ForgetMeasured();
+        battery.ForgetLearned();
         battery.charge = 1.0;
-        StoreMeasured(battery);
-        Log(L"New batteries: the measured run time was cleared");
+        StoreLessons(L"New batteries");
         Remember(true);
     }
 
@@ -234,7 +230,7 @@ DWORD UpsMonitor::Step()
         CheckPending();
         if (pending.active)
             return 1000;
-        return cur.powerFailed || cur.testing || battery.measuring ? 2000 : g_config.pollSeconds * 1000;
+        return cur.powerFailed || cur.testing ? 2000 : g_config.pollSeconds * 1000;
     }
 
     if (badReads++ == 0)
@@ -564,7 +560,7 @@ bool UpsMonitor::ReadStatus()
     return true;
 }
 
-// Works out charge and time, and keeps track of power cuts.
+// Works out charge and time, and keeps track of outages.
 void UpsMonitor::NewReadings()
 {
     ULONGLONG tick = GetTickCount64();
@@ -577,7 +573,6 @@ void UpsMonitor::NewReadings()
 
     double seconds = (tick - lastUpdate) / 1000.0;
     bool gap = batteryStarted && seconds > 600;         // the PC was asleep
-    bool measured = false;
     if (!batteryStarted) {
         SavedState saved;
         BatteryModel::Past past = BatteryModel::Unknown;
@@ -587,18 +582,19 @@ void UpsMonitor::NewReadings()
             charge = saved.charge;
             past = saved.onBattery ? BatteryModel::WasOnBattery : BatteryModel::WasOnMains;
             long long pcStarted = now - (long long)(tick / 1000);
-            if (saved.runSeconds > 0 && pcStarted > saved.time) {
-                // The last sign of life was during a power cut, and after that the PC started anew. With a low
-                // voltage at the end, the battery was used up. Otherwise somebody just switched the PC off.
-                Log(L"The PC went off during a power cut after %.1f min, charge by voltage %.0f %%",
-                    saved.runSeconds / 60, saved.runByVoltage * 100);
-                if (saved.runByVoltage < 0.5) {
+            if (saved.run.seconds > 0 && pcStarted > saved.time) {
+                // The last sign of life was during an outage, and after that the PC started anew. With a low
+                // voltage at the end, the battery was used up. Otherwise a worn battery may have given up at
+                // once, or somebody just switched the PC off, so that counts much less.
+                bool empty = saved.run.byVoltage < 0.5;
+                Log(L"The PC went off during an outage after %.1f min, charge by voltage %.0f %%",
+                    saved.run.seconds / 60, saved.run.byVoltage * 100);
+                battery.run = saved.run;
+                if (empty)
                     past = BatteryModel::LostPower;
-                    battery.run.startCharge = saved.runStartCharge;
-                    battery.run.used = saved.runUsed;
-                    battery.run.seconds = saved.runSeconds;
-                    battery.run.wattSeconds = saved.runWattSeconds;
-                    measured = cur.measuredAtStart = battery.FinishRun(0, saved.time);
+                if ((empty || saved.run.seconds >= 60) && battery.UsedUp(0, empty ? 0.12 : 0.40, saved.time)) {
+                    StoreLessons(L"Learned from the last outage");
+                    cur.emptyAtStart = empty && battery.lastRunTime == saved.time;
                 }
             }
         }
@@ -606,37 +602,28 @@ void UpsMonitor::NewReadings()
         batteryStarted = true;
         seconds = 0;
     } else if (gap) {
+        if (battery.EndRun(cur.lastAnswer))
+            StoreLessons(L"Learned from the outage before the PC went to sleep");
         battery.Start(wasFailed ? BatteryModel::WasOnBattery : BatteryModel::WasOnMains, battery.charge, seconds / 3600.0,
                       onBattery, cur.batteryVolts, cur.load);
         seconds = 0;
     }
     lastUpdate = lastGood = tick;
 
-    // A full test ends when the battery is low, but not every UPS shows that in its status.
-    if (wasTesting && !cur.testing) {
-        if (fullTest && !cur.powerFailed && battery.LooksEmpty())
-            measured = battery.FinishRun(0.07, now) || measured;
-        fullTest = false;
-    }
-    wasTesting = cur.testing;
-
-    if (battery.Update(seconds, onBattery, cur.load, cur.batteryVolts, cur.batteryLow, now) || measured) {
-        StoreMeasured(battery);
-        Log(L"Full run measured: %.1f min at %.0f W, factor %.2f", battery.lastRunMinutes, battery.lastRunWatts,
-            battery.factor);
-    }
+    if (battery.Update(seconds, onBattery, cur.load, cur.batteryVolts, cur.batteryLow, now))
+        StoreLessons(onBattery ? L"The battery is almost empty" : L"Learned from this outage");
 
     if (cur.powerFailed && !wasFailed) {
-        cur.cutStart = now;
+        cur.outageStart = now;
         Log(L"Power failed. Battery %.1f V, load %.0f %%, about %.0f min left", cur.batteryVolts, cur.load,
             battery.MinutesLeft());
     } else if (!cur.powerFailed && wasFailed) {
         // While the PC was asleep nobody saw the power return, so only the time that was seen counts.
         long long end = gap ? cur.lastAnswer : now;
-        cur.lastCutStart = cur.cutStart;
-        cur.lastCutSeconds = (int)(end - cur.cutStart);
-        cur.cutStart = 0;
-        Log(L"Power is back after %d s. Battery %.1f V, charge about %.0f %%", cur.lastCutSeconds,
+        cur.lastOutageStart = cur.outageStart;
+        cur.lastOutageSeconds = (int)(end - cur.outageStart);
+        cur.outageStart = 0;
+        Log(L"Power is back after %d s. Battery %.1f V, charge about %.0f %%", cur.lastOutageSeconds,
             cur.batteryVolts, battery.charge * 100);
     }
     bool changed = cur.powerFailed != wasFailed;
@@ -646,11 +633,13 @@ void UpsMonitor::NewReadings()
     cur.charge = battery.charge * 100.0;
     cur.minutesLeft = battery.MinutesLeft();
     cur.minutesToFull = battery.MinutesToFull();
-    cur.learned = battery.learned;
+    cur.lessons = battery.lessons;
+    cur.lastLesson = battery.lastLesson;
+    cur.watts = battery.SmoothWatts();
+    cur.fullMinutes = battery.FullMinutes(cur.watts);
     cur.lastRunMinutes = battery.lastRunMinutes;
     cur.lastRunWatts = battery.lastRunWatts;
-    cur.lastRunTime = battery.lastRunTime;
-    cur.ofNew = battery.learned ? battery.factor / BatteryModel::DefaultFactor * 100.0 : None;
+    cur.ofNew = battery.lessons && battery.spread < 0.3 ? battery.factor / BatteryModel::DefaultFactor * 100.0 : None;
     Remember(changed);
 }
 
@@ -664,8 +653,7 @@ void UpsMonitor::Carry(const Request &r)
         char text[16] = "";
         switch (r.command) {
         case QuickTest:     strcpy(text, "T\r"); break;
-        case FullTest:      strcpy(text, "TL\r"); break;
-        case StopTest:      strcpy(text, "CT\r"); fullTest = false; break;
+        case StopTest:      strcpy(text, "CT\r"); break;
         case ToggleBeeper:  strcpy(text, "Q\r"); break;
         case CancelTurnOff: strcpy(text, "C\r"); break;
         case TurnOff:       // S02R0003 = off in 2 minutes, on again 3 minutes later when there is power; R0000 = stay off
@@ -698,8 +686,7 @@ void UpsMonitor::CheckPending()
         return;
     bool done = false;
     switch (pending.command) {
-    case QuickTest:
-    case FullTest:      done = cur.testing; break;
+    case QuickTest:     done = cur.testing; break;
     case StopTest:      done = !cur.testing; break;
     case ToggleBeeper:  done = cur.beeper == pending.beeper; break;
     case TurnOff:       done = cur.turnOffSet; break;
@@ -709,8 +696,6 @@ void UpsMonitor::CheckPending()
         done = false;                   // the readings are old
     if (!done && GetTickCount64() < pending.until)
         return;
-    if (pending.command == FullTest)
-        fullTest = done;
     pending.active = false;
     cur.beeperChanging = false;
     PostMessageW(window, message, 1, MAKELPARAM(pending.command, done ? CommandDone : CommandNotConfirmed));
@@ -786,7 +771,9 @@ void UpsMonitor::LoadBatterySettings()
     battery.chargeHours = g_config.chargeHours;
     if (!batteryStarted) {
         battery.factor = g_config.factor;
-        battery.learned = g_config.learned;
+        battery.spread = g_config.spread;
+        battery.lessons = g_config.lessons;
+        battery.lastLesson = g_config.lastLesson;
         battery.lastRunMinutes = g_config.lastRunMinutes;
         battery.lastRunWatts = g_config.lastRunWatts;
         battery.lastRunTime = g_config.lastRunTime;
@@ -808,12 +795,10 @@ void UpsMonitor::Remember(bool now)
     s.time = (long long)time(NULL);
     s.charge = battery.charge;
     s.onBattery = wasFailed;
-    s.lastCutStart = wasFailed ? cur.cutStart : cur.lastCutStart;
-    s.lastCutSeconds = wasFailed ? (int)(s.time - cur.cutStart) : cur.lastCutSeconds;
-    s.runStartCharge = battery.run.startCharge;
-    s.runUsed = battery.run.used;
-    s.runSeconds = running ? battery.run.seconds : 0;
-    s.runWattSeconds = battery.run.wattSeconds;
-    s.runByVoltage = battery.run.byVoltage;
+    s.lastOutageStart = wasFailed ? cur.outageStart : cur.lastOutageStart;
+    s.lastOutageSeconds = wasFailed ? (int)(s.time - cur.outageStart) : cur.lastOutageSeconds;
+    s.run = battery.run;
+    if (!running)
+        s.run.seconds = 0;
     SaveState(s);
 }

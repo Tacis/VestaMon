@@ -33,17 +33,18 @@ struct UpsData
     // worked out here
     double charge;              // %
     double minutesLeft, minutesToFull;
-    long long cutStart;         // when the present power cut began, 0 = none
-    long long lastCutStart;     // the one before
-    int    lastCutSeconds;
-    bool   learned;
-    double lastRunMinutes, lastRunWatts;
-    long long lastRunTime;
-    double ofNew;               // the measured run time, % of that of new batteries
-    bool   measuredAtStart;     // the PC had lost its power in the last run on battery, which gave a measurement
+    long long outageStart;      // when the present outage began, 0 = none
+    long long lastOutageStart;  // the one before
+    int    lastOutageSeconds;
+    int    lessons;             // outages that the estimate was learned from
+    long long lastLesson;
+    double fullMinutes, watts;  // how long the full battery would last, and at what load
+    double lastRunMinutes, lastRunWatts;    // the last time the battery ran empty
+    double ofNew;               // run time, % of that of new batteries; NaN = not known well enough yet
+    bool   emptyAtStart;        // the battery ran empty last time, and the PC lost its power
 };
 
-enum UpsCommand { QuickTest, FullTest, StopTest, ToggleBeeper, TurnOff, CancelTurnOff };
+enum UpsCommand { QuickTest, StopTest, ToggleBeeper, TurnOff, CancelTurnOff };
 enum CommandResult { CommandDone, CommandNotConfirmed, CommandRefused, CommandNotSent };
 
 class UpsMonitor
@@ -65,7 +66,6 @@ public:
     void SettingsChanged();
     void NewBattery();
     void AskEverything();               // sends every known question (no commands) and saves the answers
-    void Measuring(bool on);            // the user runs the battery down to measure it: watch closely
 
 private:
     enum Answer { AnswerOk, AnswerNone, AnswerBroken };
@@ -90,6 +90,7 @@ private:
     void   Nap(DWORD ms);
     void   Remember(bool now);
     void   LoadBatterySettings();
+    void   StoreLessons(const wchar_t *how);
 
     HANDLE thread, stopEvent, wakeEvent, pauseEvent, releasedEvent;
     HWND   window;
@@ -97,7 +98,7 @@ private:
     CRITICAL_SECTION lock;              // guards shared, requests and the flags below
     UpsData shared;
     std::deque<Request> requests;
-    bool   settingsChanged, newBattery, askEverything, measuring;
+    bool   settingsChanged, newBattery, askEverything;
 
     // used by the thread only
     UpsData      cur;
@@ -107,7 +108,7 @@ private:
     ULONGLONG    lastUpdate, lastGood, lastExtras, lastSave, brokenSince;
     std::string  statusCommand;
     double       voltsFactor;           // some UPSes report the voltage of one battery or one cell
-    bool         knowsQI, knowsQBV, wasFailed, wasTesting, fullTest;
+    bool         knowsQI, knowsQBV, wasFailed;
     struct { bool active, beeper; UpsCommand command; ULONGLONG until; } pending;   // sent, effect not seen yet
     int          badReads, repairStep;
     bool         throughLibusb;         // the driver that is or was in use

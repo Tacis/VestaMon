@@ -47,6 +47,13 @@ bool SetAutostart(bool on)
     return result == ERROR_SUCCESS;
 }
 
+void UpdateAutostart()
+{
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, RunKey, RunName, RRF_RT_REG_SZ, NULL, NULL, &size) == ERROR_SUCCESS && !AutostartOn())
+        SetAutostart(true);
+}
+
 static void AllowShutdown()
 {
     HANDLE token;
@@ -113,13 +120,15 @@ bool NutIsRunning()
     return NutServiceRunning() || NutDriverRunning();
 }
 
-// Runs a program of Windows as administrator and waits for it, while the windows of the app stay alive.
-static ElevatedResult RunElevated(HWND owner, const wchar_t *program, const std::wstring &arguments)
+static std::wstring WindowsTool(const wchar_t *name)
 {
     wchar_t path[MAX_PATH];
     GetSystemDirectoryW(path, MAX_PATH);
-    std::wstring file = std::wstring(path) + L"\\" + program;
+    return std::wstring(path) + L"\\" + name;
+}
 
+ElevatedResult RunElevated(HWND owner, const std::wstring &file, const std::wstring &arguments, DWORD *exitCode)
+{
     SHELLEXECUTEINFOW e;
     ZeroMemory(&e, sizeof(e));
     e.cbSize = sizeof(e);
@@ -131,7 +140,7 @@ static ElevatedResult RunElevated(HWND owner, const wchar_t *program, const std:
     e.nShow = SW_HIDE;
     if (!ShellExecuteExW(&e)) {
         DWORD error = GetLastError();
-        Log(L"%ls as administrator: error %lu", program, error);
+        Log(L"%ls as administrator: error %lu", file.c_str(), error);
         return error == ERROR_CANCELLED ? ElevatedDeclined : ElevatedFailed;
     }
     DWORD code = 1;
@@ -156,14 +165,16 @@ static ElevatedResult RunElevated(HWND owner, const wchar_t *program, const std:
         GetExitCodeProcess(e.hProcess, &code);
         CloseHandle(e.hProcess);
     }
-    Log(L"%ls %ls: result %lu", program, arguments.c_str(), code);
+    Log(L"%ls %ls: result %lu", file.c_str(), arguments.c_str(), code);
+    if (exitCode)
+        *exitCode = code;
     return code == 0 ? ElevatedDone : ElevatedFailed;
 }
 
 ElevatedResult StopNut(HWND owner)
 {
     std::wstring name = std::wstring(L"\"") + NutServiceName + L"\"";
-    ElevatedResult r = RunElevated(owner, L"cmd.exe",
+    ElevatedResult r = RunElevated(owner, WindowsTool(L"cmd.exe"),
         L"/c \"sc config " + name + L" start= demand & net stop " + name +
         L" & taskkill /f /im upsmon.exe /im upsd.exe /im blazer_usb.exe /im nutdrv_qx.exe\"");
     if (r == ElevatedDeclined)
@@ -173,5 +184,5 @@ ElevatedResult StopNut(HWND owner)
 
 ElevatedResult RestartUsbPort(HWND owner)
 {
-    return RunElevated(owner, L"pnputil.exe", L"/restart-device /deviceid \"USB\\VID_0665&PID_5161\"");
+    return RunElevated(owner, WindowsTool(L"pnputil.exe"), L"/restart-device /deviceid \"USB\\VID_0665&PID_5161\"");
 }

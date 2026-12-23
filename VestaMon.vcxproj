@@ -78,6 +78,7 @@
   <ItemGroup>
     <ClCompile Include="battery.cpp" />
     <ClCompile Include="classic.cpp" />
+    <ClCompile Include="install.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="system.cpp" />
     <ClCompile Include="ups.cpp" />
@@ -87,6 +88,7 @@
   <ItemGroup>
     <ClInclude Include="battery.h" />
     <ClInclude Include="classic.h" />
+    <ClInclude Include="install.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="system.h" />
     <ClInclude Include="ups.h" />

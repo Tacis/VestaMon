@@ -9,8 +9,14 @@ const double BatteryModel::DefaultFactor = 0.55;
 static const double InverterEfficiency = 0.80;
 static const double InverterOwnWatts   = 25.0;
 
+const double BatteryModel::DefaultSpread = 0.45;    // the first guess can be wrong by half
+static const double SpreadPerDay = 0.02;            // what was learned slowly gets out of date
+
+static const double Recovery      = 0.20;           // an empty battery gets about this much back just by resting
+static const double FastestCharge = 2.0;            // the charger may be twice as fast as the setting says
+
 static const double ChargeAtLowSignal  = 0.07;      // what is still left when the UPS says "battery low"
-static const double ChargeAtLowVoltage = 0.035;     // here a measurement ends when the UPS did not say it
+static const double ChargeAtLowVoltage = 0.035;     // here the battery counts as empty even if the UPS does not say it
 
 // CSB GP1272 (12 V, 7.2 Ah), constant power to 10.02 V at 25 C: watts per battery, minutes.
 static const double Curve[][2] = {
@@ -30,15 +36,21 @@ static double Clamp(double v, double lo, double hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+static double Root(double a, double b, double c)
+{
+    return std::sqrt(a * a + b * b + c * c);
+}
+
 BatteryModel::BatteryModel()
     : ratedWatts(600), blockAh(7.0), blocks(2), chargeHours(6.6),
-      factor(DefaultFactor), learned(false), lastRunMinutes(0), lastRunWatts(0), lastRunTime(0),
-      measuring(false), charge(1.0), load(-1), voltCharge(1.0), discharging(false), runFactor(DefaultFactor),
-      runFinished(false), refTaken(false), refUsed(0), refVoltCharge(1.0)
+      factor(DefaultFactor), spread(DefaultSpread), lessons(0), lastLesson(0),
+      lastRunMinutes(0), lastRunWatts(0), lastRunTime(0), charge(1.0), load(-1), most(1.0), voltCharge(1.0),
+      lowSeconds(0), lessonAge(0), discharging(false), runFactor(DefaultFactor), usedUp(false)
 {
-    run.startCharge = 1.0;
-    run.used = run.seconds = run.wattSeconds = 0;
-    run.byVoltage = 1.0;
+    run = Run();
+    run.startCharge = run.byVoltage = 1.0;
+    run.factorBefore = DefaultFactor;
+    run.spreadBefore = DefaultSpread;
 }
 
 double BatteryModel::DatasheetMinutes(double watts) const
@@ -71,10 +83,12 @@ double BatteryModel::MinutesToFull() const
     return (1.0 - charge) * chargeHours * 60.0;
 }
 
-void BatteryModel::ForgetMeasured()
+void BatteryModel::ForgetLearned()
 {
     factor = DefaultFactor;
-    learned = false;
+    spread = DefaultSpread;
+    lessons = 0;
+    lastLesson = 0;
     lastRunMinutes = lastRunWatts = 0;
     lastRunTime = 0;
 }
@@ -96,20 +110,108 @@ double BatteryModel::ChargeFromVoltage(double volts, double loadPercent) const
     return 0.0;
 }
 
-// Compares how much charge the voltage says is gone with how much the datasheet says is gone.
-double BatteryModel::FactorFromVoltage() const
-{
-    double used = run.used - refUsed;
-    double gone = refVoltCharge - voltCharge;
-    if (!refTaken || used < 0.02)
-        return factor;
+// ---------------------------------------------------------------------------------------------
+// Learning
 
-    double seen = Clamp(used / (gone > 0.05 ? gone : 0.05), factor * 0.25, factor * 1.8);
-    // The longer the run, the more the voltage is trusted; a measured factor is trusted more than a guess.
-    double depth = gone > used ? gone : used;
-    double trust = Clamp((depth - 0.08) / 0.35, 0.0, 1.0) * (learned ? 0.35 : 0.90);
-    return std::exp(std::log(factor) * (1.0 - trust) + std::log(seen) * trust);
+// A battery that was not full at the start: how full it was is an estimate too.
+double BatteryModel::StartError() const
+{
+    return 0.4 * (1.0 - run.startCharge) / (run.startCharge > 0.05 ? run.startCharge : 0.05);
 }
+
+// What the present run says about the factor. Draws a line through the charge as the voltage shows it, and
+// follows that line down to zero. Returns false when the run is too short to say anything.
+bool BatteryModel::Judge(double &seen, double &error) const
+{
+    const double before = run.factorBefore;
+    double u = 0, v = 0, var = 0, fall = 0;
+    if (run.n >= 60) {
+        u = run.u / run.n;
+        v = run.v / run.n;
+        var = run.uu / run.n - u * u;                   // how far the parts used are spread out
+        fall = var > 1e-8 ? -(run.uv / run.n - u * v) / var : 0;    // charge lost per part used
+    }
+    // How much charge the line covers, taken cautiously: neither a flat nor a steep start proves much. Only when
+    // the voltage falls fast is half of that fall believed at once, because then the battery may be worn out.
+    double width = std::sqrt(12.0 * var), expected = width / before;
+    double covered = width * fall;
+    if (covered > expected)
+        covered = covered / 2 > expected ? covered / 2 : expected;
+    if (covered >= 0.10) {
+        double end = u + v / fall;                      // the part used at which the line reaches zero
+        if (end < run.used)
+            end = run.used;                             // it is not empty yet
+        seen = Clamp(end / run.startCharge, before / 4, before * 2);
+        // Only the part that is still ahead is uncertain.
+        double ahead = Clamp(1.0 - run.used / (seen * run.startCharge), 0.0, 1.0);
+        error = Root(0.12, ahead * Root(0.35, 0.08 / covered, 0), StartError());
+        return true;
+    }
+    // No line yet, but the voltage is higher than it could be if the battery were as small as assumed.
+    double least = run.used / (0.15 + (run.startCharge > voltCharge ? run.startCharge - voltCharge : 0.0));
+    if (run.seconds < 240 || least <= before)
+        return false;
+    seen = least < before * 2 ? least : before * 2;
+    error = Root(0.40, StartError(), 0);
+    return true;
+}
+
+// Puts together what was known and what was seen, each with the weight it deserves.
+void BatteryModel::Combine(double &factor, double &spread, double seen, double error)
+{
+    double known = spread * spread, measured = error * error;
+    double difference = std::log(seen / factor);
+    // A good measurement that is far off means that the battery is a different one now, or has failed.
+    if (error < 0.25 && known < difference * difference / 4)
+        known = difference * difference / 4;
+    double weight = known / (known + measured);
+    factor = Clamp(factor * std::exp(weight * difference), 0.02, 3.0);
+    // Similar outages repeat the same mistakes, so they never make the factor quite certain.
+    double least = error * 0.6 < spread ? error * 0.6 : spread;
+    spread = std::sqrt(known * (1.0 - weight));
+    if (spread < least)
+        spread = least;
+}
+
+// A run can be judged more than once. Each time it starts from what was known before the run.
+void BatteryModel::Learn(double seen, double error, long long now)
+{
+    factor = run.factorBefore;
+    spread = run.spreadBefore;
+    Combine(factor, spread, seen, error);
+    if (!run.counted)
+        lessons++;
+    run.counted = true;
+    lastLesson = now;
+    lessonAge = 0;
+}
+
+bool BatteryModel::EndRun(long long now)
+{
+    double seen, error;
+    if (!discharging || usedUp || !Judge(seen, error))
+        return false;
+    Learn(seen, error, now);
+    return true;
+}
+
+bool BatteryModel::UsedUp(double chargeLeft, double error, long long now)
+{
+    if (run.seconds < 5 || run.startCharge - chargeLeft < 0.05)
+        return false;
+    usedUp = true;
+    double real = Clamp(run.used / (run.startCharge - chargeLeft), 0.02, 3.0);
+    Learn(real, Root(error, StartError(), 0), now);
+    runFactor = real;
+    if (run.startCharge >= 0.8 && error < 0.2) {
+        lastRunMinutes = run.seconds / 60.0;
+        lastRunWatts = run.wattSeconds / run.seconds;
+        lastRunTime = now;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
 
 void BatteryModel::Start(Past past, double savedCharge, double hoursSince, bool onBattery, double volts, double loadPercent)
 {
@@ -125,6 +227,7 @@ void BatteryModel::Start(Past past, double savedCharge, double hoursSince, bool 
     else
         charge = savedCharge < 0.05 ? savedCharge : 0.05;   // used up; nobody knows for how long it has been charging
     charge = Clamp(charge, 0.0, 1.0);
+    most = past == Unknown ? 1.0 : Clamp(savedCharge + Recovery + FastestCharge * hoursSince / chargeHours, charge, 1.0);
 }
 
 bool BatteryModel::Update(double seconds, bool onBattery, double loadPercent, double volts, bool batteryLow,
@@ -137,25 +240,33 @@ bool BatteryModel::Update(double seconds, bool onBattery, double loadPercent, do
         load += (loadPercent - load) * (1.0 - std::exp(-seconds / 30.0));
 
     if (!onBattery) {
+        bool news = discharging && EndRun(now);
         discharging = false;
         run.used = run.seconds = run.wattSeconds = 0;
         charge = Clamp(charge + seconds / 3600.0 / chargeHours, 0.0, 1.0);
         // While charging, the voltage climbs from about 12.6 V when empty to 13.5 V at three quarters. That
-        // corrects the charge when nobody saw how long the battery has been charging.
+        // corrects the charge when nobody saw how long the battery has been charging. But right after a long outage
+        // it climbs much faster than the battery fills, so there is a limit.
+        most = Clamp(most + FastestCharge * seconds / 3600.0 / chargeHours, charge, 1.0);
         double atLeast = 0.75 * Clamp((volts / blocks - 12.6) / 0.9, 0.0, 1.0);
+        if (atLeast > most)
+            atLeast = most;
         if (charge < atLeast)
             charge = atLeast;
-        return false;
+        return news;
     }
 
     if (!discharging) {
         // The first reading on battery starts a new run. The time before it was still on mains.
         discharging = true;
-        runFactor = factor;
+        double days = lastLesson > 0 && now > lastLesson ? (now - lastLesson) / 86400.0 : 0;
+        run = Run();
         run.startCharge = charge;
-        run.used = run.seconds = run.wattSeconds = 0;
-        runFinished = refTaken = false;
+        run.factorBefore = runFactor = factor;
+        run.spreadBefore = Clamp(Root(spread, SpreadPerDay * std::sqrt(days), 0), 0.0, DefaultSpread);
         run.byVoltage = voltCharge = ChargeFromVoltage(volts, loadPercent);
+        usedUp = false;
+        lowSeconds = lessonAge = 0;
         return false;
     }
 
@@ -165,18 +276,26 @@ bool BatteryModel::Update(double seconds, bool onBattery, double loadPercent, do
     run.wattSeconds += watts * seconds;
     run.byVoltage = ChargeFromVoltage(volts, loadPercent);
     voltCharge += (run.byVoltage - voltCharge) * (1.0 - std::exp(-seconds / 20.0));
+    lessonAge += seconds;
 
-    // The voltage dips and recovers when the load arrives, so the first minute is not used.
-    if (!refTaken && run.seconds >= 60) {
-        refTaken = true;
-        refUsed = run.used;
-        refVoltCharge = voltCharge;
+    // The voltage dips and recovers when the load arrives, so the first minute and a half is not used. At the
+    // top of the scale the voltage says only "full", which gives no slope.
+    if (run.seconds >= 90 && run.byVoltage < 0.98) {
+        run.n += seconds;
+        run.u += seconds * run.used;
+        run.v += seconds * run.byVoltage;
+        run.uu += seconds * run.used * run.used;
+        run.uv += seconds * run.used * run.byVoltage;
     }
-    runFactor += (FactorFromVoltage() - runFactor) * (1.0 - std::exp(-seconds / 30.0));
+    double seen, error, target = run.factorBefore, unused = run.spreadBefore;
+    if (Judge(seen, error))
+        Combine(target, unused, seen, error);
+    if (!usedUp)
+        runFactor += (target - runFactor) * (1.0 - std::exp(-seconds / 30.0));
 
     // Charge counted from the time and the load, kept within reach of what the voltage says.
     double counted = run.startCharge - run.used / runFactor;
-    if (refTaken) {
+    if (run.seconds >= 60) {
         double highest = voltCharge + 0.12 + 0.15 * voltCharge;
         double lowest = voltCharge * 0.60 - 0.03;
         counted = Clamp(counted, lowest, highest);
@@ -184,35 +303,17 @@ bool BatteryModel::Update(double seconds, bool onBattery, double loadPercent, do
     double step = seconds / 60.0 * 0.40;                // move by at most 40 % per minute
     charge = Clamp(counted, charge - step, charge + step);
 
-    // The signal can flicker while the load arrives, so it counts after half a minute.
-    bool measuredNow = batteryLow && run.seconds >= 30 && FinishRun(ChargeAtLowSignal, now);
+    // The signal can flicker while the load arrives or jumps, so it counts after half a minute and only when it
+    // stays. While it stays, the battery keeps showing that it lasts longer.
+    lowSeconds = batteryLow ? lowSeconds + seconds : 0;
+    bool low = lowSeconds >= 5 && run.seconds >= 30, empty = run.seconds >= 60 && voltCharge < ChargeAtLowVoltage;
+    bool news = (low || empty) && (!usedUp || lessonAge >= 30)
+        && UsedUp(low ? ChargeAtLowSignal : ChargeAtLowVoltage, 0.12, now);
     if (batteryLow && charge > ChargeAtLowSignal)
         charge = ChargeAtLowSignal;
-    if (measuring && !runFinished && refTaken && voltCharge < ChargeAtLowVoltage) {
-        measuredNow = FinishRun(ChargeAtLowVoltage, now);
-        if (charge > ChargeAtLowVoltage)
-            charge = ChargeAtLowVoltage;
-    }
+    if (empty && charge > ChargeAtLowVoltage)
+        charge = ChargeAtLowVoltage;
     charge = Clamp(charge, 0.0, 1.0);
-    return measuredNow;
-}
-
-bool BatteryModel::FinishRun(double chargeLeft, long long now)
-{
-    if (runFinished || run.seconds < 5)
-        return false;
-    runFinished = true;
-    if (run.startCharge < 0.5)
-        return false;               // started half empty: too vague to measure anything
-
-    double real = Clamp(run.used / (run.startCharge - chargeLeft), 0.02, 2.0);
-    // The fuller the battery was, the more this run counts against what was known before. A run that was
-    // made to measure the battery replaces it.
-    factor = learned && !measuring ? factor + (real - factor) * 0.6 * run.startCharge : real;
-    runFactor = real;
-    learned = true;
-    lastRunMinutes = run.seconds / 60.0;
-    lastRunWatts = run.wattSeconds / run.seconds;
-    lastRunTime = now;
-    return true;
+    most = Clamp(charge + Recovery, 0.0, 1.0);
+    return news;
 }

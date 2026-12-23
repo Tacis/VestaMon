@@ -1,5 +1,6 @@
 // util.h - settings, log file and a few small helpers.
 #pragma once
+#include "battery.h"
 #include <windows.h>
 #include <string>
 
@@ -23,8 +24,10 @@ struct Config
     int    lowMinutes;
     // UPS and battery
     double ratedWatts, ratedVA, blockAh, chargeHours;
-    double factor;
-    bool   learned;
+    // what the outages have taught, see battery.h
+    double factor, spread;
+    int    lessons;
+    long long lastLesson;
     double lastRunMinutes, lastRunWatts;
     long long lastRunTime;
     // USB
@@ -32,20 +35,24 @@ struct Config
     char   protocol[8];         // command that worked last time: Q1, QS or D
 };
 
+// This PC loses its power now and then, often at the very moment when there is something to save. So everything is
+// kept in small files that reach the disk at once and are replaced as a whole: they are either old or new, never
+// damaged. (Windows writes the registry to the disk some time later.)
+
 extern Config g_config;
 void LoadConfig();
-void SaveConfig();
+void SaveConfig();              // the settings: everything except what the outages have taught
+void SaveLessons();             // only that
 
-// What has to survive when the PC loses power in the middle of a power cut. Saved every few seconds then,
-// so it has a file of its own and the settings cannot get damaged.
+// Saved every few seconds during an outage
 struct SavedState
 {
     long long time;             // when it was saved
     double charge;              // 0 to 1
     bool   onBattery;
-    long long lastCutStart;     // the present power cut, or the last one
-    int    lastCutSeconds;
-    double runStartCharge, runUsed, runSeconds, runWattSeconds, runByVoltage;   // the present run on battery
+    long long lastOutageStart;  // the present outage, or the last one
+    int    lastOutageSeconds;
+    BatteryModel::Run run;      // the present run on battery; seconds = 0 when there is none
 };
 
 bool LoadState(SavedState &state);

@@ -1178,7 +1178,7 @@ protected:
     {
         MessageIcon(dc, S(11), S(12), S(32), icon);
         int y = textH < 32 ? 12 + (32 - textH) / 2 : 12;
-        RECT r = { S(57), S(y), S(57) + S(330) + 1, S(y + textH + 4) };
+        RECT r = { S(57), S(y), S(57) + S(330), S(y + textH + 4) };   // as wide as it was measured, so it breaks the same way
         Text(dc, r, text, font, Black, DT_LEFT | DT_WORDBREAK);
     }
     void Command(int id) { EndModal(id); }
